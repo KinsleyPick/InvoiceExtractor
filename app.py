@@ -1464,6 +1464,50 @@ CHARTER_QUESTION = "How much is the business spending, and with which vendors, e
 if st.session_state["current_page"] == "Dashboard":
     st.header("Spending Dashboard")
     st.markdown(f"**Charter question:** {CHARTER_QUESTION}")
+    
+    if st.button("Load 36 Sample Invoices (Temporary)"):
+        connection = None
+
+        try:
+            import seed_invoices
+
+            connection = get_database_connection()
+            inserted = 0
+
+            with connection.cursor() as cursor:
+                for r in seed_invoices.build_records():
+                    cursor.execute(
+                        """
+                        INSERT IGNORE INTO invoices (
+                            saved_by, source_pdf, vendor, invoice_number,
+                            invoice_date_text, invoice_date, subtotal,
+                            discount, shipping, tax, total, needs_review,
+                            review_fields, duplicate_attempts
+                        )
+                        VALUES (
+                            'seed', 'seed_invoices.py', %(vendor)s,
+                            %(invoice_number)s, %(invoice_date_text)s,
+                            %(invoice_date)s, %(subtotal)s, %(discount)s,
+                            %(shipping)s, %(tax)s, %(total)s,
+                            %(needs_review)s, %(review_fields)s,
+                            %(duplicate_attempts)s
+                        )
+                        """,
+                        r,
+                    )
+                    inserted += cursor.rowcount
+
+            connection.commit()
+            st.success(f"Successfully loaded {inserted} new sample invoices.")
+
+        except Exception as e:
+            if connection:
+                connection.rollback()
+            st.error(f"Could not load sample invoices: {e}")
+
+        finally:
+            if connection:
+                connection.close()
 
     try:
         invoices = load_saved_invoices()
