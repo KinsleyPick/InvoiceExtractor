@@ -81,6 +81,182 @@ def initialize_user_table():
     finally:
         connection.close()
 
+# SAVED INVOICES (MySQL)
+# Every reviewed invoice is stored here so the dashboard can summarise it.
+# A second upload of the same vendor + invoice number is not stored again;
+# it is counted as a duplicate caught instead.
+
+REQUIRED_FIELDS = ["Vendor", "Invoice Number", "Date", "Subtotal", "Tax", "Total"]
+
+
+def initialize_invoice_table():
+    connection = get_database_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS invoices (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    saved_by VARCHAR(100),
+                    source_pdf VARCHAR(255),
+                    vendor VARCHAR(255),
+                    invoice_number VARCHAR(100),
+                    invoice_date_text VARCHAR(100),
+                    invoice_date DATE NULL,
+                    subtotal DECIMAL(12, 2) NULL,
+                    discount DECIMAL(12, 2) NULL,
+                    shipping DECIMAL(12, 2) NULL,
+                    tax DECIMAL(12, 2) NULL,
+                    total DECIMAL(12, 2) NULL,
+                    needs_review TINYINT(1) NOT NULL DEFAULT 0,
+                    review_fields VARCHAR(255),
+                    duplicate_attempts INT NOT NULL DEFAULT 0,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE KEY uniq_vendor_invoice (vendor, invoice_number)
+                )
+            """)
+
+        connection.commit()
+
+    finally:
+        connection.close()
+
+
+def parse_money(value):
+    if value is None:
+        return None
+
+    text = str(value).strip()
+
+    if not text or text.lower().startswith("needs review"):
+        return None
+
+    text = re.sub(r"(?i)usd|\$|,|\s", "", text)
+
+    try:
+        return round(float(text), 2)
+    except ValueError:
+        return None
+
+
+def parse_invoice_date(value):
+    if value is None:
+        return None
+
+    text = str(value).strip()
+
+    if not text or text.lower().startswith("needs review"):
+        return None
+
+    text = re.sub(r"\s+,", ",", text)
+
+    for day_first in (False, True):
+        parsed = pd.to_datetime(text, errors="coerce", dayfirst=day_first)
+
+        if pd.notna(parsed):
+            return parsed.date()
+
+    return None
+
+
+def clean_text(value):
+    if value is None:
+        return None
+
+    text = str(value).strip()
+
+    if not text or text.lower().startswith("needs review"):
+        return None
+
+    return text
+
+
+def save_invoices(rows, saved_by):
+    """Save reviewed rows. Returns (saved, duplicates, skipped)."""
+    saved = duplicates = skipped = 0
+    connection = get_database_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            for row in rows:
+                vendor = clean_text(row.get("Vendor"))
+                invoice_number = clean_text(row.get("Invoice Number"))
+
+                if not vendor or not invoice_number:
+                    skipped += 1
+                    continue
+
+                values = {
+                    "Vendor": vendor,
+                    "Invoice Number": invoice_number,
+                    "Date": parse_invoice_date(row.get("Date")),
+                    "Subtotal": parse_money(row.get("Subtotal")),
+                    "Tax": parse_money(row.get("Tax")),
+                    "Total": parse_money(row.get("Total")),
+                }
+                missing = [name for name in REQUIRED_FIELDS if values[name] is None]
+
+                cursor.execute(
+                    "SELECT id FROM invoices WHERE vendor = %s AND invoice_number = %s",
+                    (vendor, invoice_number)
+                )
+                existing = cursor.fetchone()
+
+                if existing:
+                    cursor.execute(
+                        "UPDATE invoices SET duplicate_attempts = duplicate_attempts + 1 WHERE id = %s",
+                        (existing["id"],)
+                    )
+                    duplicates += 1
+                    continue
+
+                cursor.execute(
+                    """
+                    INSERT INTO invoices (
+                        saved_by, source_pdf, vendor, invoice_number,
+                        invoice_date_text, invoice_date, subtotal, discount,
+                        shipping, tax, total, needs_review, review_fields
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        saved_by,
+                        clean_text(row.get("Source PDF")),
+                        vendor,
+                        invoice_number,
+                        clean_text(row.get("Date")),
+                        values["Date"],
+                        values["Subtotal"],
+                        parse_money(row.get("Discount")),
+                        parse_money(row.get("Shipping")),
+                        values["Tax"],
+                        values["Total"],
+                        1 if missing else 0,
+                        ", ".join(missing),
+                    )
+                )
+                saved += 1
+
+        connection.commit()
+
+    finally:
+        connection.close()
+
+    return saved, duplicates, skipped
+
+
+def load_saved_invoices():
+    connection = get_database_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT * FROM invoices ORDER BY invoice_date DESC, id DESC")
+            return pd.DataFrame(cursor.fetchall())
+
+    finally:
+        connection.close()
+
+
 def create_demo_user():
     username = os.environ.get("DEMO_USERNAME")
     password = os.environ.get("DEMO_PASSWORD")
@@ -618,6 +794,7 @@ if os.environ.get("LOCAL_PREVIEW") != "true":
     try:
         initialize_user_table()
         create_demo_user()
+        initialize_invoice_table()
 
     except Exception:
         st.error(
@@ -630,7 +807,110 @@ if os.environ.get("LOCAL_PREVIEW") != "true":
 
 st.session_state.setdefault("authenticated", False)
 
+
+# PUBLIC LANDING PAGE
+# Shown to anyone who is not logged in. The app itself stays behind the
+# login below. A visitor who asks for an app page directly (?page=... or
+# ?login) is sent straight to the login form instead of the landing page.
+
+def render_landing_page():
+    st.markdown(
+        """
+        <style>
+        @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap');
+        .kb-landing, .kb-landing * { font-family: 'DM Sans', sans-serif; }
+        .kb-landing { max-width: 980px; margin: 0 auto; color: #123B5D; }
+        .kb-mast { display: flex; align-items: center; gap: 12px; }
+        .kb-mast .m1 { font-size: 46px; font-weight: 700; letter-spacing: -2px; }
+        .kb-mast .m2 { font-size: 38px; color: #2878A8; }
+        .kb-mast .m3 { font-size: 30px; font-weight: 500; letter-spacing: 2px; }
+        .kb-rule { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 10px; }
+        .kb-rule div { width: 100%; }
+        .kb-tag { color: #526477; font-size: 14px; letter-spacing: 2px; font-weight: 600; }
+        .kb-hero { margin: 46px 0 12px; }
+        .kb-hero h1 { font-size: 50px; line-height: 1.05; font-weight: 700; margin: 0 0 16px; color: #123B5D; }
+        .kb-hero p { font-size: 20px; line-height: 1.5; color: #2E4A63; max-width: 760px; margin: 0; }
+        .kb-for { margin: 26px 0 30px; padding: 14px 18px; border-left: 4px solid #2878A8;
+                  background: #FFFFFF; border-radius: 6px; font-size: 17px; color: #2E4A63; }
+        .kb-for b { color: #123B5D; }
+        .kb-benefits { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 30px; }
+        .kb-card { background: #FFFFFF; border: 1px solid #D5E4EC; border-radius: 10px; padding: 20px; }
+        .kb-card h3 { font-size: 19px; margin: 0 0 8px; color: #123B5D; }
+        .kb-card p { font-size: 15.5px; line-height: 1.5; margin: 0; color: #2E4A63; }
+        .kb-num { font-size: 13px; font-weight: 700; color: #2878A8; letter-spacing: 1.5px; margin-bottom: 6px; }
+        .kb-foot { color: #6B7F92; font-size: 13px; margin-top: 34px; }
+        @media (max-width: 800px) {
+            .kb-benefits { grid-template-columns: 1fr; }
+            .kb-hero h1 { font-size: 36px; }
+        }
+        </style>
+
+        <div class="kb-landing">
+          <div class="kb-mast">
+            <span class="m1">K&amp;B</span><span class="m2">|</span><span class="m3">Solutions</span>
+          </div>
+          <div class="kb-rule">
+            <div style="height:4px;background:#123B5D;"></div>
+            <div style="height:3px;background:#2878A8;"></div>
+            <div style="height:2px;background:#8FC5DF;"></div>
+          </div>
+          <div class="kb-tag">INVOICE EXTRACTOR</div>
+
+          <div class="kb-hero">
+            <h1>Every invoice, read for you.</h1>
+            <p>Upload your PDF invoices and get the vendor, invoice number, date, subtotal,
+            tax and total for each one, in a single table you can review and correct.</p>
+          </div>
+
+          <div class="kb-for">
+            <b>Built for CellMax</b> — a clearer way to organize invoices, review vendor spending, and keep track of monthly expenses.
+          </div>
+
+          <div class="kb-benefits">
+            <div class="kb-card">
+              <div class="kb-num">01</div>
+              <h3>Minutes, not an afternoon</h3>
+              <p>In our test, 10 invoices took 1 minute 57 seconds with the tool,
+              compared with 15 minutes 54 seconds by hand.</p>
+            </div>
+            <div class="kb-card">
+              <div class="kb-num">02</div>
+              <h3>It tells you when it isn't sure</h3>
+              <p>Missing or doubtful values are flagged for review instead of being
+              guessed, and every total is checked against its parts.</p>
+            </div>
+            <div class="kb-card">
+              <div class="kb-num">03</div>
+              <h3>See where the money goes</h3>
+              <p>Your saved invoices add up to spending by vendor and by month,
+              on one dashboard.</p>
+            </div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+    cta_col1, cta_col2, cta_col3 = st.columns([1, 1, 1])
+    with cta_col2:
+        if st.button("Log in", type="primary", use_container_width=True, key="landing_login"):
+            st.session_state["show_login"] = True
+            st.rerun()
+
+    st.markdown(
+        "<div class='kb-landing'><div class='kb-foot'>K&amp;B Solutions · MMIS 6299 · "
+        "Georgia College &amp; State University · All invoice data shown in the app is fictional.</div></div>",
+        unsafe_allow_html=True
+    )
+
+
 if not st.session_state["authenticated"]:
+
+    asked_for_app_page = ("page" in st.query_params) or ("login" in st.query_params)
+
+    if not st.session_state.get("show_login") and not asked_for_app_page:
+        render_landing_page()
+        st.stop()
 
     login_col1, login_col2, login_col3 = st.columns([1, 1.2, 1])
 
@@ -681,6 +961,11 @@ if not st.session_state["authenticated"]:
                         "Please try again."
                     )
 
+            if st.button("← Back to home", use_container_width=True, key="back_home"):
+                st.session_state["show_login"] = False
+                st.query_params.clear()
+                st.rerun()
+
     st.stop()
 
 # LOGOUT BUTTON
@@ -692,6 +977,7 @@ with top_col2:
         st.session_state["authenticated"] = False
         st.session_state.pop("username", None)
         st.session_state["current_page"] = "Upload Invoices"
+        st.session_state["show_login"] = False
         st.rerun()
 # Page navigation
 if "current_page" not in st.session_state:
@@ -763,7 +1049,7 @@ st.markdown(
 st.divider()
 
 # Page navigation bar
-page_col1, page_col2 = st.columns(2)
+page_col1, page_col2, page_col3 = st.columns(3)
 
 with page_col1:
     if st.button(
@@ -781,6 +1067,15 @@ with page_col2:
         type="primary" if st.session_state["current_page"] == "Results" else "secondary"
     ):
         st.session_state["current_page"] = "Results"
+        st.rerun()
+
+with page_col3:
+    if st.button(
+        "3. Dashboard",
+        use_container_width=True,
+        type="primary" if st.session_state["current_page"] == "Dashboard" else "secondary"
+    ):
+        st.session_state["current_page"] = "Dashboard"
         st.rerun()
 
 st.divider()
@@ -1131,4 +1426,144 @@ if st.session_state["current_page"] == "Results":
 
         st.caption(
             "Review flagged fields before relying on extracted values."
+        )
+
+        st.write("### Save to Invoice Records")
+        st.caption(
+            "When the fields look right, save them. Saved invoices feed the dashboard. "
+            "An invoice already on record (same vendor and invoice number) is not saved twice."
+        )
+
+        if st.button("Save Invoices", type="primary", key="save_invoices"):
+            try:
+                saved, duplicates, skipped = save_invoices(
+                    edited_df.to_dict("records"),
+                    st.session_state.get("username", "unknown")
+                )
+
+                message = f"Saved {saved} invoice(s)."
+                if duplicates:
+                    message += f" {duplicates} duplicate(s) caught and not saved again."
+                if skipped:
+                    message += f" {skipped} skipped: vendor or invoice number is missing."
+
+                st.success(message)
+
+            except Exception:
+                st.error("The invoices could not be saved. Please try again.")
+
+    else:
+        st.info("No results yet. Upload invoices on page 1 first.")
+
+
+# DASHBOARD PAGE
+# Reads the saved invoices live from MySQL every time the page is shown.
+
+CHARTER_QUESTION = "How much is the business spending, and with which vendors, each month?"
+
+if st.session_state["current_page"] == "Dashboard":
+    st.header("Spending Dashboard")
+    st.markdown(f"**Charter question:** {CHARTER_QUESTION}")
+
+    try:
+        invoices = load_saved_invoices()
+    except Exception:
+        st.error("The saved invoices could not be loaded. Please try again.")
+        st.stop()
+
+    if invoices.empty:
+        st.info("No invoices have been saved yet. Extract invoices and click Save Invoices on the Results page.")
+        st.stop()
+
+    for column in ("subtotal", "discount", "shipping", "tax", "total"):
+        invoices[column] = pd.to_numeric(invoices[column], errors="coerce")
+
+    invoices["invoice_date"] = pd.to_datetime(invoices["invoice_date"], errors="coerce")
+    invoices["Month"] = invoices["invoice_date"].dt.to_period("M").astype(str)
+    invoices.loc[invoices["invoice_date"].isna(), "Month"] = "No date"
+
+    total_spend = invoices["total"].sum()
+    missing_total_count = int(invoices["total"].isna().sum())
+    needing_review = int(invoices["needs_review"].sum())
+    duplicates_caught = int(invoices["duplicate_attempts"].sum())
+
+    kpi1, kpi2, kpi3, kpi4 = st.columns(4)
+    kpi1.metric("Total spend", f"${total_spend:,.2f}")
+    kpi2.metric("Invoices saved", f"{len(invoices)}")
+    kpi3.metric("Need review", f"{needing_review}")
+    kpi4.metric("Duplicate attempts recorded", f"{duplicates_caught}")
+
+    if missing_total_count > 0:
+        st.caption(
+            f"{missing_total_count} saved invoice(s) have no recorded total. "
+            "These invoices are excluded from the spending totals."
+        )
+
+    by_vendor = (
+        invoices.groupby("vendor", as_index=False)["total"].sum()
+        .sort_values("total", ascending=False)
+    )
+    top_vendor = by_vendor.iloc[0]
+    share = top_vendor["total"] / total_spend * 100 if total_spend else 0
+
+    dated = invoices[invoices["Month"] != "No date"]
+    by_month = dated.groupby("Month", as_index=False)["total"].sum().sort_values("Month")
+
+    answer = (
+        f"Across {len(invoices)} saved invoices the business has spent **${total_spend:,.2f}** "
+        f"with **{invoices['vendor'].nunique()} vendors**. The largest is **{top_vendor['vendor']}** "
+        f"at ${top_vendor['total']:,.2f} ({share:.0f}% of spend)."
+    )
+
+    if missing_total_count > 0:
+        answer += (
+            f" {missing_total_count} invoice(s) have no recorded total "
+            "and are excluded from this spending calculation."
+        )
+
+    if not by_month.empty:
+        peak = by_month.loc[by_month["total"].idxmax()]
+        answer += f" The highest month was **{peak['Month']}** at ${peak['total']:,.2f}."
+
+    st.markdown(f"**Answer:** {answer}")
+
+    chart1, chart2 = st.columns(2)
+
+    with chart1:
+        st.subheader("Spend by vendor")
+        st.bar_chart(by_vendor.set_index("vendor")["total"], horizontal=True)
+
+    with chart2:
+        st.subheader("Spend by month")
+        if by_month.empty:
+            st.caption("No saved invoice has a readable date yet.")
+        else:
+            st.bar_chart(by_month.set_index("Month")["total"])
+
+    st.subheader("Invoices needing review")
+    review_rows = invoices[invoices["needs_review"] == 1]
+    if review_rows.empty:
+        st.caption("Every saved invoice has all six required fields.")
+    else:
+        st.dataframe(
+            review_rows[["vendor", "invoice_number", "invoice_date_text", "total", "review_fields"]]
+            .rename(columns={
+                "vendor": "Vendor", "invoice_number": "Invoice Number",
+                "invoice_date_text": "Date", "total": "Total", "review_fields": "Missing fields"
+            }),
+            hide_index=True, use_container_width=True
+        )
+
+    st.subheader("Duplicates caught")
+    dup_rows = invoices[invoices["duplicate_attempts"] > 0]
+    if dup_rows.empty:
+        st.caption("No invoice has been uploaded twice.")
+    else:
+        st.dataframe(
+            dup_rows[["vendor", "invoice_number", "total", "duplicate_attempts"]]
+            .rename(columns={
+                "vendor": "Vendor", "invoice_number": "Invoice Number",
+                "total": "Total", "duplicate_attempts": "Times re-uploaded"
+            }),
+            hide_index=True, use_container_width=True
         )
