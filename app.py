@@ -898,7 +898,7 @@ if os.environ.get("LOCAL_PREVIEW") != "true":
 # PERSISTENT LOGIN
 
 cookie_manager = stx.CookieManager(key="login_cookie_manager")
-login_cookie = st.context.cookies.get("kb_login_token")
+login_cookie = cookie_manager.get(cookie="kb_login_token")
 
 saved_username = validate_login_token(login_cookie)
 
