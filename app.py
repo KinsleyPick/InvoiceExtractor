@@ -901,6 +901,8 @@ cookie_manager = stx.CookieManager(key="login_cookie_manager")
 login_cookie = cookie_manager.get(cookie="kb_login_token")
 
 saved_username = validate_login_token(login_cookie)
+st.write("DEBUG - Cookie received:", bool(login_cookie))
+st.write("DEBUG - Token validated:", bool(saved_username))
 
 if saved_username:
     st.session_state["authenticated"] = True
