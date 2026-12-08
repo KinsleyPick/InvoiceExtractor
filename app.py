@@ -900,15 +900,14 @@ if os.environ.get("LOCAL_PREVIEW") != "true":
 cookie_manager = stx.CookieManager(key="login_cookie_manager")
 login_cookie = st.context.cookies.get("kb_login_token")
 
-if "authenticated" not in st.session_state:
-    saved_username = validate_login_token(login_cookie)
+saved_username = validate_login_token(login_cookie)
 
-    if saved_username:
-        st.session_state["authenticated"] = True
-        st.session_state["username"] = saved_username
-        st.session_state["login_token"] = login_cookie
-    else:
-        st.session_state["authenticated"] = False
+if saved_username:
+    st.session_state["authenticated"] = True
+    st.session_state["username"] = saved_username
+    st.session_state["login_token"] = login_cookie
+elif "authenticated" not in st.session_state:
+    st.session_state["authenticated"] = False
 
 # PUBLIC LANDING PAGE
 # Shown to anyone who is not logged in. The app itself stays behind the
