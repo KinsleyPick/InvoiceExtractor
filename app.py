@@ -6,6 +6,8 @@ import os
 import hashlib
 import hmac
 import secrets
+import datetime
+import extra_streamlit_components as stx
 from urllib.parse import urlparse, unquote
 import pymysql
 
@@ -75,6 +77,94 @@ def initialize_user_table():
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
+
+        connection.commit()
+
+    finally:
+        connection.close()
+
+def initialize_login_token_table():
+    connection = get_database_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS login_tokens (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    username VARCHAR(100) NOT NULL,
+                    token_hash CHAR(64) NOT NULL UNIQUE,
+                    expires_at DATETIME NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    INDEX idx_login_username (username)
+                )
+            """)
+
+        connection.commit()
+
+    finally:
+        connection.close()
+
+def create_login_token(username):
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    expires_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=365)
+
+    connection = get_database_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO login_tokens (username, token_hash, expires_at)
+                VALUES (%s, %s, %s)
+                """,
+                (username, token_hash, expires_at.replace(tzinfo=None))
+            )
+
+        connection.commit()
+
+    finally:
+        connection.close()
+
+    return token
+
+def validate_login_token(token):
+    if not token:
+        return None
+
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    connection = get_database_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT username
+                FROM login_tokens
+                WHERE token_hash = %s AND expires_at > UTC_TIMESTAMP()
+                """,
+                (token_hash,)
+            )
+
+            result = cursor.fetchone()
+            return result["username"] if result else None
+
+    finally:
+        connection.close()
+
+def revoke_login_token(token):
+    if not token:
+        return
+
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    connection = get_database_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "DELETE FROM login_tokens WHERE token_hash = %s",
+                (token_hash,)
+            )
 
         connection.commit()
 
@@ -793,6 +883,7 @@ if os.environ.get("LOCAL_PREVIEW") != "true":
 
     try:
         initialize_user_table()
+        initialize_login_token_table()
         create_demo_user()
         initialize_invoice_table()
 
@@ -804,9 +895,20 @@ if os.environ.get("LOCAL_PREVIEW") != "true":
         st.stop()
 
 # AUTHENTICATION
+# PERSISTENT LOGIN
 
-st.session_state.setdefault("authenticated", False)
+cookie_manager = stx.CookieManager(key="login_cookie_manager")
+login_cookie = st.context.cookies.get("kb_login_token")
 
+if "authenticated" not in st.session_state:
+    saved_username = validate_login_token(login_cookie)
+
+    if saved_username:
+        st.session_state["authenticated"] = True
+        st.session_state["username"] = saved_username
+        st.session_state["login_token"] = login_cookie
+    else:
+        st.session_state["authenticated"] = False
 
 # PUBLIC LANDING PAGE
 # Shown to anyone who is not logged in. The app itself stays behind the
@@ -949,8 +1051,18 @@ if not st.session_state["authenticated"]:
             if login_submitted:
                 try:
                     if authenticate_user(username.strip(), password):
+                        logged_in_username = username.strip()
+                        new_token = create_login_token(logged_in_username)
+                        st.session_state["login_token"] = new_token
+
+                        cookie_manager.set(
+                            "kb_login_token",
+                            new_token,
+                            expires_at=datetime.datetime.now() + datetime.timedelta(days=365)
+                        )
+
                         st.session_state["authenticated"] = True
-                        st.session_state["username"] = username.strip()
+                        st.session_state["username"] = logged_in_username
                         st.rerun()
                     else:
                         st.error("Incorrect username or password.")
@@ -974,8 +1086,12 @@ top_col1, top_col2 = st.columns([5, 1])
 
 with top_col2:
     if st.button("Log Out", use_container_width=True):
+        revoke_login_token(st.session_state.get("login_token") or login_cookie)
+        cookie_manager.delete("kb_login_token")
+
         st.session_state["authenticated"] = False
         st.session_state.pop("username", None)
+        st.session_state.pop("login_token", None)
         st.session_state["current_page"] = "Upload Invoices"
         st.session_state["show_login"] = False
         st.rerun()
