@@ -1096,7 +1096,12 @@ with top_col2:
         st.rerun()
 # Page navigation
 if "current_page" not in st.session_state:
-    st.session_state["current_page"] = "Upload Invoices"
+    saved_page = st.query_params.get("page", "Upload Invoices")
+
+    if saved_page not in ["Upload Invoices", "Results", "Dashboard"]:
+        saved_page = "Upload Invoices"
+
+    st.session_state["current_page"] = saved_page
 
 if "all_invoice_results" not in st.session_state:
     st.session_state["all_invoice_results"] = []
@@ -1173,6 +1178,7 @@ with page_col1:
         type="primary" if st.session_state["current_page"] == "Upload Invoices" else "secondary"
     ):
         st.session_state["current_page"] = "Upload Invoices"
+        st.query_params["page"] = "Upload Invoices"
         st.rerun()
 
 with page_col2:
@@ -1182,6 +1188,7 @@ with page_col2:
         type="primary" if st.session_state["current_page"] == "Results" else "secondary"
     ):
         st.session_state["current_page"] = "Results"
+        st.query_params["page"] = "Results"
         st.rerun()
 
 with page_col3:
@@ -1191,6 +1198,7 @@ with page_col3:
         type="primary" if st.session_state["current_page"] == "Dashboard" else "secondary"
     ):
         st.session_state["current_page"] = "Dashboard"
+        st.query_params["page"] = "Dashboard"
         st.rerun()
 
 st.divider()
