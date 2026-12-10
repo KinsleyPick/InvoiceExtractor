@@ -1534,6 +1534,7 @@ if st.session_state["current_page"] == "Upload Invoices":
                 st.session_state["all_invoice_results"] = all_invoice_results
                 st.session_state["debug_invoice_text"] = extracted_text
                 st.session_state["current_page"] = "Results"
+                st.query_params["page"] = "Results"
                 st.rerun()                          
 
     else:
@@ -1609,6 +1610,25 @@ if st.session_state["current_page"] == "Results":
 CHARTER_QUESTION = "How much is the business spending, and with which vendors, each month?"
 
 if st.session_state["current_page"] == "Dashboard":
+    
+    # ONE-TIME DATABASE CLEANUP
+    if not st.session_state.get("_2012_cleanup_done", False):
+        connection = get_database_connection()
+
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("""
+                    DELETE FROM invoices
+                    WHERE YEAR(invoice_date) = 2012
+                """)
+                deleted_count = cursor.rowcount
+
+            connection.commit()
+            st.session_state["_2012_cleanup_done"] = True
+            st.success(f"Removed {deleted_count} invoices dated in 2012.")
+
+        finally:
+            connection.close()
     st.header("Spending Dashboard")
     st.markdown(f"**Charter question:** {CHARTER_QUESTION}")
 
